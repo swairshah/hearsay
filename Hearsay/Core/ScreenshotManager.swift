@@ -22,7 +22,7 @@ final class ScreenshotManager {
     private var sessionStartTime: Date?
     
     /// Callback when a screenshot is captured
-    var onScreenshotCaptured: ((Int) -> Void)?
+    var onScreenshotCaptured: ((CapturedFigure, Int) -> Void)?
     
     private init() {
         createFiguresDirectory()
@@ -115,7 +115,7 @@ final class ScreenshotManager {
                         self?.currentSessionFigures.append(figure)
                         let count = self?.currentSessionFigures.count ?? 0
                         screenshotLogger.info("Screenshot captured: \(outputURL.lastPathComponent) at \(captureTimestamp)s (total: \(count))")
-                        self?.onScreenshotCaptured?(count)
+                        self?.onScreenshotCaptured?(figure, count)
                     } else {
                         screenshotLogger.info("Screenshot cancelled or failed (status: \(process.terminationStatus))")
                     }

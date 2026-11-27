@@ -1,8 +1,9 @@
 import AppKit
+import ImageIO
 
 /// The visual content of the recording indicator pill.
 /// Minimal design: waveform when recording, waveform + dots when transcribing.
-/// Screenshot count lines appear outside the pill to the right.
+/// Screenshots taken while recording show as little sheets outside the pill, to the right.
 final class RecordingIndicator: NSView {
     
     enum State {
@@ -14,12 +15,22 @@ final class RecordingIndicator: NSView {
     
     private(set) var state: State = .recording
     
-    /// Number of screenshots/figures captured in current session
-    var figureCount: Int = 0 {
-        didSet {
-            figureCountView.count = figureCount
+    /// Number of screenshots/figures captured in current session. Setting it to 0 clears them.
+    var figureCount: Int {
+        get { figureCountView.count }
+        set {
+            if newValue == 0 { figureCountView.reset() }
             needsLayout = true
         }
+    }
+
+    /// A screenshot was just taken: it joins the little stack beside the pill.
+    func addFigure(_ url: URL) {
+        let options = [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: 160, kCGImageSourceCreateThumbnailWithTransform: true] as CFDictionary
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, options) else { return }
+        figureCountView.push(thumbnail)
+        needsLayout = true
     }
     
     /// Whether to show figure count (enabled during toggle recording)
@@ -49,7 +60,7 @@ final class RecordingIndicator: NSView {
     private let pillBackground = CALayer()
     private let waveformView = WaveformView()
     private let dotsView = AnimatedDotsView()
-    private let figureCountView = FigureCountView()
+    private let figureCountView = FigureStackView()
     private let clipCountView = ClipCountView()
     private let checkmarkView = CheckmarkView()
     
@@ -506,96 +517,110 @@ private class AnimatedDotsView: NSView {
 /// Displays vertical lines indicating screenshot count.
 /// Appears outside the pill to the right.
 /// Visual: ||| (lines for each figure captured)
-private class FigureCountView: NSView {
-    
-    var count: Int = 0 {
-        didSet {
-            updateLines()
-        }
-    }
-    
-    private var lineLayers: [CALayer] = []
-    private var borderLayers: [CALayer] = []
-    private let maxLines = 9  // Cap visual at 9 lines
-    
-    private let lineWidth: CGFloat = 2
-    private let lineHeight: CGFloat = 14
-    private let lineSpacing: CGFloat = 4
-    private let borderWidth: CGFloat = 2  // Black border thickness
-    
-    /// Calculate ideal width based on count
-    var idealWidth: CGFloat {
-        if count == 0 {
-            return 0  // Nothing to show
-        }
-        let linesShown = min(count, maxLines)
-        let totalLineWidth = lineWidth + borderWidth * 2  // Line + border on each side
-        return CGFloat(linesShown) * totalLineWidth + CGFloat(linesShown - 1) * lineSpacing
-    }
-    
+/// Screenshots taken while talking, as little sheets beside the pill: the newest on top, a
+/// couple of earlier ones peeking out under it, and how many once there's more than one.
+private final class FigureStackView: NSView {
+    private(set) var count = 0
+    private var sheets: [CALayer] = []
+    private let badge = CATextLayer()
+    private let badgeBackground = CALayer()
+
+    private static let sheet = CGSize(width: 40, height: 28)
+    private static let shown = 3
+    private static let tilts: [CGFloat] = [-4, 6, -10]
+
+    var idealWidth: CGFloat { count == 0 ? 0 : Self.sheet.width + 10 }
+
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         setup()
     }
-    
+
     required init?(coder: NSCoder) {
         super.init(coder: coder)
         setup()
     }
-    
+
     private func setup() {
         wantsLayer = true
+        badgeBackground.backgroundColor = NSColor.white.cgColor
+        badgeBackground.cornerRadius = 7.5
+        badgeBackground.shadowColor = NSColor.black.cgColor
+        badgeBackground.shadowOpacity = 0.35
+        badgeBackground.shadowRadius = 1.5
+        badgeBackground.shadowOffset = CGSize(width: 0, height: -0.5)
+        badgeBackground.zPosition = 10
+        badge.fontSize = 9.5
+        badge.font = NSFont.systemFont(ofSize: 9.5, weight: .bold)
+        badge.foregroundColor = NSColor(white: 0.12, alpha: 1).cgColor
+        badge.alignmentMode = .center
+        badge.contentsScale = NSScreen.main?.backingScaleFactor ?? 2
+        badgeBackground.addSublayer(badge)
+        badgeBackground.isHidden = true
+        layer?.addSublayer(badgeBackground)
     }
-    
-    private func updateLines() {
-        // Remove existing layers
-        for line in lineLayers {
-            line.removeFromSuperlayer()
-        }
-        for border in borderLayers {
-            border.removeFromSuperlayer()
-        }
-        lineLayers.removeAll()
-        borderLayers.removeAll()
-        
-        // Create new lines with borders
-        let linesShown = min(count, maxLines)
-        for _ in 0..<linesShown {
-            // Black border layer (behind)
-            let border = CALayer()
-            border.backgroundColor = NSColor.black.cgColor
-            border.cornerRadius = (lineWidth + borderWidth * 2) / 2
-            layer?.addSublayer(border)
-            borderLayers.append(border)
-            
-            // White line layer (front)
-            let line = CALayer()
-            line.backgroundColor = NSColor.white.cgColor
-            line.cornerRadius = lineWidth / 2
-            layer?.addSublayer(line)
-            lineLayers.append(line)
-        }
-        
+
+    func push(_ image: CGImage) {
+        count += 1
+        // A white-edged sheet with a soft shadow; the picture inside is cropped to fill it.
+        let holder = CALayer()
+        holder.shadowColor = NSColor.black.cgColor
+        holder.shadowOpacity = 0.45
+        holder.shadowRadius = 2
+        holder.shadowOffset = CGSize(width: 0, height: -1)
+        let picture = CALayer()
+        picture.contents = image
+        picture.contentsGravity = .resizeAspectFill
+        picture.masksToBounds = true
+        picture.cornerRadius = 3.5
+        picture.borderColor = NSColor.white.cgColor
+        picture.borderWidth = 1.5
+        holder.addSublayer(picture)
+        layer?.addSublayer(holder)
+        sheets.append(holder)
+        while sheets.count > Self.shown { sheets.removeFirst().removeFromSuperlayer() }
+        badge.string = "\(count)"
+        needsLayout = true
+        layoutSubtreeIfNeeded()
+
+        let pop = CASpringAnimation(keyPath: "transform.scale")
+        pop.fromValue = 0.3
+        pop.toValue = 1
+        pop.damping = 11
+        pop.stiffness = 260
+        pop.duration = pop.settlingDuration
+        holder.add(pop, forKey: "pop")
+    }
+
+    func reset() {
+        count = 0
+        sheets.forEach { $0.removeFromSuperlayer() }
+        sheets.removeAll()
+        badgeBackground.isHidden = true
         needsLayout = true
     }
-    
+
     override func layout() {
         super.layout()
-        
-        // Position lines centered
-        let totalLineWidth = lineWidth + borderWidth * 2
-        let totalLineHeight = lineHeight + borderWidth * 2
-        let lineY = (bounds.height - lineHeight) / 2
-        let borderY = (bounds.height - totalLineHeight) / 2
-        var x: CGFloat = 0
-        
-        for i in 0..<lineLayers.count {
-            // Position border (slightly larger, behind)
-            borderLayers[i].frame = NSRect(x: x, y: borderY, width: totalLineWidth, height: totalLineHeight)
-            // Position white line (centered on border)
-            lineLayers[i].frame = NSRect(x: x + borderWidth, y: lineY, width: lineWidth, height: lineHeight)
-            x += totalLineWidth + lineSpacing
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let size = Self.sheet
+        let center = CGPoint(x: size.width / 2 + 2, y: bounds.midY)
+        // Newest last in `sheets`, drawn on top and tilted least.
+        for (i, holder) in sheets.reversed().enumerated() {
+            holder.bounds = CGRect(origin: .zero, size: size)
+            holder.position = CGPoint(x: center.x - CGFloat(i) * 2.5, y: center.y + CGFloat(i) * 0.5)
+            holder.zPosition = CGFloat(Self.shown - i)
+            holder.setAffineTransform(CGAffineTransform(rotationAngle: Self.tilts[i] * .pi / 180))
+            holder.shadowPath = CGPath(roundedRect: holder.bounds, cornerWidth: 3.5, cornerHeight: 3.5, transform: nil)
+            holder.sublayers?.first?.frame = holder.bounds
         }
+        badgeBackground.isHidden = count < 2
+        let width: CGFloat = count >= 10 ? 20 : 15
+        badgeBackground.frame = CGRect(x: center.x + size.width / 2 - width / 2 + 1, y: center.y + size.height / 2 - 13, width: width, height: 15)
+        badgeBackground.cornerRadius = 7.5
+        badge.frame = CGRect(x: 0, y: 1.5, width: width, height: 13)
+        CATransaction.commit()
     }
 }
 

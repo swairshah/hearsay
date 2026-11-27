@@ -361,12 +361,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         // Set up screenshot manager callback — fires when screenshot is actually saved (after drag+release)
-        ScreenshotManager.shared.onScreenshotCaptured = { [weak self] count in
+        ScreenshotManager.shared.onScreenshotCaptured = { [weak self] figure, count in
             guard let self = self else { return }
             logger.info("Screenshot captured: count=\(count)")
             diagnosticLog.event("recording.screenshot_captured", fields: ["count": "\(count)"])
             SoundPlayer.shared.play(.screenshot)
-            self.recordingIndicator.figureCount = count
+            self.recordingIndicator.addFigure(figure.url)
             // Resize window to fit new indicator width
             self.recordingWindow.positionOnScreen(width: self.recordingIndicator.idealWidth)
         }

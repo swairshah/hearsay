@@ -76,8 +76,11 @@ final class HotkeyMonitor {
     private var rightOptionDownAlone = false
     private var holdModifierWasPressed = false
     private var holdStartedAt: Date?
+    /// Another modifier was down with the hold key at some point during this hold.
+    private var otherModifierJoinedHold = false
     /// Another modifier joining the hold key this soon means a shortcut, not dictation.
-    private let shortcutCancelWindow: TimeInterval = 0.5
+    /// Generous, because starting a recording can keep the main thread busy for a while.
+    private let shortcutCancelWindow: TimeInterval = 1.0
     
     // Double-tap detection
     private var lastTapTime: Date?
@@ -306,11 +309,15 @@ final class HotkeyMonitor {
     }
     
     private func pollHoldMode(holdJustPressed: Bool, holdJustReleased: Bool, otherModifiers: Bool) {
+        if !holdJustPressed && !holdJustReleased && holdModifierWasPressed && otherModifiers {
+            otherModifierJoinedHold = true
+        }
         if state == .idle {
             if holdJustPressed && !otherModifiers {
                 hotkeyLogger.info("HOLD KEY DOWN (poll) - starting HOLD recording")
                 rightOptionDownAlone = true
                 holdStartedAt = Date()
+                otherModifierJoinedHold = false
                 state = .recordingHold
                 DispatchQueue.main.async { [weak self] in
                     self?.onRecordingStart?()
@@ -324,9 +331,7 @@ final class HotkeyMonitor {
                 hotkeyLogger.info("HOLD KEY UP (poll) - stopping HOLD recording")
                 rightOptionDownAlone = false
                 state = .idle
-                DispatchQueue.main.async { [weak self] in
-                    self?.onRecordingStop?()
-                }
+                endHoldOnRelease()
             } else if otherModifiers && rightOptionDownAlone {
                 hotkeyLogger.info("Other modifier pressed (poll) - canceling HOLD recording")
                 rightOptionDownAlone = false
@@ -352,6 +357,22 @@ final class HotkeyMonitor {
                 cancel()
             } else {
                 self?.onRecordingStop?()
+            }
+        }
+    }
+
+    /// The hold key came up. While the main thread is busy starting the recording, the poll can
+    /// see a quick shortcut's keys already up before the events that would show it was one, so a
+    /// quick release waits a moment for those events before deciding.
+    private func endHoldOnRelease() {
+        let quick = holdStartedAt.map { Date().timeIntervalSince($0) < shortcutCancelWindow } ?? false
+        holdStartedAt = nil
+        DispatchQueue.main.asyncAfter(deadline: .now() + (quick ? 0.15 : 0)) { [weak self] in
+            guard let self else { return }
+            if quick, self.otherModifierJoinedHold, let cancel = self.onRecordingCancel {
+                cancel()
+            } else {
+                self.onRecordingStop?()
             }
         }
     }
@@ -428,6 +449,10 @@ final class HotkeyMonitor {
         let holdJustPressed = holdKeyIsPressed && !holdModifierWasPressed
         let holdJustReleased = !holdKeyIsPressed && holdModifierWasPressed
         defer { holdModifierWasPressed = holdKeyIsPressed }
+        // Noted whatever the state: the poll may already have ended this hold.
+        if holdKeyIsPressed && otherModifiers {
+            otherModifierJoinedHold = true
+        }
         
         // The event tap handles the same logic as polling but via events.
         // Double-tap mode is handled by pollDoubleTapMode via the polling timer,
@@ -440,6 +465,7 @@ final class HotkeyMonitor {
                     hotkeyLogger.info("HOLD KEY DOWN - starting HOLD recording")
                     rightOptionDownAlone = true
                     holdStartedAt = Date()
+                    otherModifierJoinedHold = false
                     state = .recordingHold
                     DispatchQueue.main.async { [weak self] in
                         self?.onRecordingStart?()
@@ -450,9 +476,7 @@ final class HotkeyMonitor {
                     hotkeyLogger.info("HOLD KEY UP - stopping HOLD recording")
                     rightOptionDownAlone = false
                     state = .idle
-                    DispatchQueue.main.async { [weak self] in
-                        self?.onRecordingStop?()
-                    }
+                    endHoldOnRelease()
                 } else if otherModifiers && rightOptionDownAlone {
                     hotkeyLogger.info("Other modifier pressed - canceling HOLD recording")
                     rightOptionDownAlone = false

@@ -31,6 +31,8 @@ private struct Command {
             try runProcess("/usr/bin/osascript", ["-e", "tell application id \"com.swair.hearsay\" to quit"])
         case "dictate":
             try await dictate(rest)
+        case "route":
+            try await route(rest)
         case "stop":
             try await control(rest, action: "stop")
         case "cancel":
@@ -159,6 +161,66 @@ private struct Command {
         }
     }
 
+    /// Hold the dictation route: while this runs, Hold Right Option dictations
+    /// print here instead of pasting at the cursor. Ctrl-C gives the route back.
+    private func route(_ args: [String]) async throws {
+        var parser = ArgumentParser(args)
+        let caller = try parser.stringValue(after: "--caller") ?? "hearsay-cli"
+        let jsonOutput = parser.flag("--json")
+        try parser.rejectUnused()
+
+        let info = try LocalAPIInfo.load()
+        guard let url = URL(string: "http://\(info.host):\(info.port)/v1/route") else {
+            throw CLIError("invalid local API URL")
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 60 * 60 * 24
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(["caller": caller])
+
+        let (bytes, response) = try await URLSession(configuration: .ephemeral).bytes(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw CLIError("local API did not return an HTTP response")
+        }
+        guard http.statusCode == 200 else {
+            var data = Data()
+            for try await byte in bytes { data.append(byte) }
+            if let apiError = try? JSONDecoder().decode(APIErrorResponse.self, from: data) {
+                throw CLIError(apiError.message, exitCode: http.statusCode == 409 ? 75 : 1)
+            }
+            throw CLIError("local API returned HTTP \(http.statusCode)")
+        }
+
+        stderr("Dictation goes here now. Hold Right Option to talk, Ctrl-C to stop.")
+        var event = ""
+        for try await line in bytes.lines {
+            if line.hasPrefix("event: ") {
+                event = String(line.dropFirst(7))
+                continue
+            }
+            guard line.hasPrefix("data: ") else { continue }
+            let payload = String(line.dropFirst(6))
+            if jsonOutput {
+                print("{\"event\":\"\(event)\",\"data\":\(payload)}")
+                fflush(stdout)
+                continue
+            }
+            guard event == "result" || event == "error",
+                  let result = try? JSONDecoder().decode(DictationResult.self, from: Data(payload.utf8)) else { continue }
+            switch result.status {
+            case "completed":
+                print(result.text ?? "")
+                fflush(stdout)
+            case "failed":
+                stderr("dictation failed: \(result.error ?? "unknown error")")
+            default:
+                break
+            }
+        }
+        throw CLIError("Hearsay closed the route")
+    }
+
     private func control(_ args: [String], action: String) async throws {
         guard args.count == 1, let requestId = args.first else {
             throw CLIError("usage: hearsay \(action) REQUEST_ID", exitCode: 64)
@@ -208,6 +270,7 @@ private struct Command {
           hearsay api
           hearsay health
           hearsay dictate [--caller NAME] [--request-id UUID] [--json] [--stop-on-enter]
+          hearsay route [--caller NAME] [--json]
           hearsay stop REQUEST_ID
           hearsay cancel REQUEST_ID
           hearsay history [--limit N] [--json]

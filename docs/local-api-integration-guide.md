@@ -189,6 +189,65 @@ GET /v1/dictations/{requestId}/events
 This is a Server-Sent Events stream. It may emit `state`, `result`, or `error`
 events. The simplest integration can skip this and rely on local UI state.
 
+## Receiving Hotkey Dictations (Route)
+
+The endpoints above start dictation from your app. If you would rather the user
+keep using Hearsay's own hotkey, an app can ask Hearsay to send those
+dictations to it instead of pasting at the cursor. Tiro does this while a note
+is open, so Hold Right Option dictates into the note even when you are reading
+in another app.
+
+```http
+POST /v1/route
+Content-Type: application/json
+
+{"caller": "tiro", "label": "Note in progress"}
+```
+
+The response is a Server-Sent Events stream that stays open. Keeping it open
+holds the route; closing it gives the route back, and hotkey dictation pastes
+at the cursor again. There is nothing else to release, so a caller that quits
+or crashes never strands the hotkey. Hearsay also sends a `: ping` comment
+every 15 seconds and drops the route if that fails.
+
+Events:
+
+```text
+event: route
+data: {"routeId":"…","caller":"tiro"}
+
+event: state
+data: {"requestId":"…","state":"recording"}
+
+event: state
+data: {"requestId":"…","state":"transcribing"}
+
+event: result
+data: {"requestId":"…","status":"completed","text":"…","durationSeconds":3.2}
+```
+
+`result` can also carry `"status":"cancelled"` (the hold key turned out to be
+part of a shortcut), and `error` carries `"status":"failed"` with an `error`
+message. Each dictation has its own `requestId`.
+
+Rules:
+
+- One route at a time. Another caller gets `409 route_taken`; the same caller
+  claiming again replaces its old stream.
+- The route is checked when recording starts. If it is gone by the time the
+  transcript is ready, Hearsay pastes the text as usual, so nothing is lost.
+  Every transcript is saved to Hearsay's history either way.
+- `GET /v1/health` includes `"routedTo": "<caller>"` while a route is held.
+
+Try it from a terminal:
+
+```bash
+hearsay route --caller my-test
+```
+
+Hold Right Option and talk: the transcript prints there instead of pasting.
+Ctrl-C gives the route back.
+
 ## End-to-End curl Test
 
 Terminal 1:
@@ -255,6 +314,7 @@ Common HTTP errors:
   unsupported mode.
 - `404 not_found`: request ID is not active or known.
 - `409 busy`: another dictation is recording or transcribing.
+- `409 route_taken`: another caller holds the dictation route.
 - `503 microphone_permission_missing`: Hearsay does not have microphone access.
 - `503 transcriber_unavailable`: no transcription model is available.
 - `500 recording_failed` or `500 transcription_failed`: Hearsay could not finish

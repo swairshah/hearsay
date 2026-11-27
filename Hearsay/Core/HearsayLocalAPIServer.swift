@@ -10,6 +10,9 @@ protocol HearsayLocalAPIServerDelegate: AnyObject {
     @MainActor func startCallerDictation(request: DictationRequest) throws
     @MainActor func stopCallerDictation(requestId: UUID) throws
     @MainActor func cancelCallerDictation(requestId: UUID) throws
+    @MainActor func localAPIRoute() -> DictationRoute?
+    @MainActor func claimRoute(caller: String, label: String?) throws -> DictationRoute
+    @MainActor func releaseRoute(id: UUID)
     @MainActor func startMeeting(title: String?, replay: MeetingRecorder.ReplaySource?) throws -> UUID
     @MainActor func stopMeeting() throws -> UUID
     @MainActor func openMeeting(id: UUID?, view: String?) -> Bool
@@ -24,6 +27,12 @@ final class HearsayLocalAPIServer {
     private var pendingResultResponses: [String: NWConnection] = [:]
     private var latestStates: [String: DictationState] = [:]
     private var completedResults: [String: DictationResult] = [:]
+    private var route: (id: UUID, connection: NWConnection)?
+    private var routePing: DispatchSourceTimer?
+
+    /// Keep-alive comments on the route stream, so a caller that vanished
+    /// without closing its socket is noticed and the route released.
+    private static let routePingInterval: TimeInterval = 15
 
     init(delegate: HearsayLocalAPIServerDelegate) {
         self.delegate = delegate
@@ -71,6 +80,28 @@ final class HearsayLocalAPIServer {
                 connection.cancel()
             }
             self.pendingResultResponses.removeAll()
+            self.route?.connection.cancel()
+            self.route = nil
+            self.routePing?.cancel()
+            self.routePing = nil
+        }
+    }
+
+    /// Send an event to the caller holding the route. `completion` reports
+    /// whether it went out, so the app can paste instead when it didn't.
+    func sendRouteEvent(routeId: UUID, name: String, object: Encodable, completion: ((Bool) -> Void)? = nil) {
+        queue.async {
+            guard let route = self.route, route.id == routeId,
+                  let data = Self.eventData(name: name, object: object) else {
+                completion?(false)
+                return
+            }
+            route.connection.send(content: data, completion: .contentProcessed { error in
+                if error != nil {
+                    self.endRoute(id: routeId)
+                }
+                completion?(error == nil)
+            })
         }
     }
 
@@ -178,6 +209,11 @@ final class HearsayLocalAPIServer {
         if request.method == "GET", components.count == 4,
            components[0] == "v1", components[1] == "dictations", components[3] == "events" {
             handleEvents(requestId: components[2], on: connection)
+            return
+        }
+
+        if request.method == "POST", components == ["v1", "route"] {
+            handleRoute(request, on: connection)
             return
         }
 
@@ -351,13 +387,17 @@ final class HearsayLocalAPIServer {
         Task { @MainActor in
             let state = delegate?.localAPIState() ?? .unavailable
             let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown"
-            sendJSON(connection, status: 200, object: [
+            var health: [String: Any] = [
                 "ok": true,
                 "app": "Hearsay",
                 "version": version,
                 "apiVersion": 1,
                 "state": state.rawValue
-            ] as [String: Any])
+            ]
+            if let route = delegate?.localAPIRoute() {
+                health["routedTo"] = route.caller
+            }
+            sendJSON(connection, status: 200, object: health)
         }
     }
 
@@ -559,6 +599,117 @@ final class HearsayLocalAPIServer {
         }
     }
 
+    // MARK: - Route
+
+    private struct RoutePayload: Decodable {
+        let caller: String
+        let label: String?
+    }
+
+    /// `POST /v1/route`: while this response stays open, hotkey dictations go to
+    /// the caller as server-sent events instead of being pasted. Closing the
+    /// connection gives the route back.
+    private func handleRoute(_ request: HTTPRequest, on connection: NWConnection) {
+        guard let payload = try? JSONDecoder().decode(RoutePayload.self, from: request.body) else {
+            sendError(connection, status: 400, code: "invalid_request", message: "Request body must be valid JSON with a caller")
+            return
+        }
+        let caller = payload.caller.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !caller.isEmpty else {
+            sendError(connection, status: 400, code: "invalid_request", message: "caller is required")
+            return
+        }
+
+        Task { @MainActor in
+            let claimed: DictationRoute
+            do {
+                guard let delegate else { throw CallerDictationError.busy(state: .unavailable) }
+                claimed = try delegate.claimRoute(caller: caller, label: payload.label)
+            } catch {
+                sendAPIError(error, on: connection)
+                return
+            }
+            queue.async {
+                self.openRoute(claimed, on: connection)
+            }
+        }
+    }
+
+    private func openRoute(_ claimed: DictationRoute, on connection: NWConnection) {
+        // The same caller claiming again (say, after a restart) replaces its old stream.
+        if let previous = route {
+            route = nil
+            previous.connection.cancel()
+        }
+
+        let headers = [
+            "HTTP/1.1 200 OK",
+            "Content-Type: text/event-stream",
+            "Cache-Control: no-cache",
+            "Connection: keep-alive",
+            "",
+            ""
+        ].joined(separator: "\r\n")
+        var opening = Data(headers.utf8)
+        if let hello = Self.eventData(name: "route", object: [
+            "routeId": claimed.id.uuidString,
+            "caller": claimed.caller
+        ]) {
+            opening.append(hello)
+        }
+
+        route = (claimed.id, connection)
+        connection.send(content: opening, completion: .contentProcessed { [weak self] error in
+            if error != nil {
+                self?.endRoute(id: claimed.id)
+            }
+        })
+        watchForRouteClose(id: claimed.id, connection: connection)
+        startRoutePing()
+        apiLogger.info("Dictation routed to \(claimed.caller, privacy: .public)")
+    }
+
+    /// The caller never sends anything more, so any read that completes means it hung up.
+    private func watchForRouteClose(id: UUID, connection: NWConnection) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 1024) { [weak self] _, _, isComplete, error in
+            guard let self else { return }
+            if isComplete || error != nil {
+                self.endRoute(id: id)
+            } else {
+                self.watchForRouteClose(id: id, connection: connection)
+            }
+        }
+    }
+
+    private func startRoutePing() {
+        guard routePing == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + Self.routePingInterval, repeating: Self.routePingInterval)
+        timer.setEventHandler { [weak self] in
+            guard let self, let route = self.route else { return }
+            route.connection.send(content: Data(": ping\n\n".utf8), completion: .contentProcessed { [weak self] error in
+                if error != nil {
+                    self?.endRoute(id: route.id)
+                }
+            })
+        }
+        timer.resume()
+        routePing = timer
+    }
+
+    /// Runs on `queue`.
+    private func endRoute(id: UUID) {
+        guard let current = route, current.id == id else { return }
+        route = nil
+        routePing?.cancel()
+        routePing = nil
+        current.connection.cancel()
+        apiLogger.info("Dictation route released")
+        Task { @MainActor in
+            self.delegate?.releaseRoute(id: id)
+        }
+    }
+
     private func handleEvents(requestId: String, on connection: NWConnection) {
         guard UUID(uuidString: requestId) != nil else {
             sendError(connection, status: 400, code: "invalid_request", message: "requestId must be a UUID")
@@ -671,24 +822,28 @@ final class HearsayLocalAPIServer {
         })
     }
 
-    private func sendEvent(name: String, object: Encodable, requestId: String) {
-        guard let streams = eventStreams[requestId], !streams.isEmpty else {
-            return
-        }
-
+    private static func eventData(name: String, object: Encodable) -> Data? {
         let payload: Data
         do {
             payload = try JSONEncoder().encode(AnyEncodable(object))
         } catch {
             apiLogger.error("Failed to encode SSE event: \(error.localizedDescription)")
-            return
+            return nil
         }
 
         guard let json = String(data: payload, encoding: .utf8) else {
+            return nil
+        }
+
+        return Data("event: \(name)\ndata: \(json)\n\n".utf8)
+    }
+
+    private func sendEvent(name: String, object: Encodable, requestId: String) {
+        guard let streams = eventStreams[requestId], !streams.isEmpty,
+              let data = Self.eventData(name: name, object: object) else {
             return
         }
 
-        let data = Data("event: \(name)\ndata: \(json)\n\n".utf8)
         for stream in streams {
             stream.send(content: data, completion: .contentProcessed { [weak self, weak stream] error in
                 guard let self, let stream, error != nil else { return }
@@ -715,6 +870,10 @@ final class HearsayLocalAPIServer {
 
             for key in self.pendingResultResponses.keys where self.pendingResultResponses[key] === connection {
                 self.pendingResultResponses.removeValue(forKey: key)
+            }
+
+            if let route = self.route, route.connection === connection {
+                self.endRoute(id: route.id)
             }
         }
     }

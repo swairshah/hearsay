@@ -11,6 +11,8 @@ private extension DictationMode {
             return "paste_at_cursor"
         case .returnToCaller:
             return "return_to_caller"
+        case .routed:
+            return "routed"
         }
     }
 }
@@ -49,6 +51,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var currentTranscriptionID: UUID?
     private var activeDictationMode: DictationMode = .pasteAtCursor
     private var activeCallerRequest: DictationRequest?
+    /// The caller (such as Tiro, while a note is open) that hotkey dictations go to instead of the cursor.
+    private var activeRoute: DictationRoute?
     private var recentRecorderStopFailures = 0
     private var lastRecorderStopFailureAt: Date?
     private var didAutoRelaunchForRecorderFailure = false
@@ -337,6 +341,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         
         hotkeyMonitor.onRecordingStop = { [weak self] in
             self?.stopRecording()
+        }
+
+        hotkeyMonitor.onRecordingCancel = { [weak self] in
+            self?.cancelHotkeyRecording()
         }
         
         hotkeyMonitor.onScreenshotRequested = { [weak self] in
@@ -750,8 +758,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Recording
     
     private func startRecording() {
+        let mode: DictationMode = activeRoute.map { .routed(caller: $0.caller, requestId: UUID()) } ?? .pasteAtCursor
         do {
-            try beginRecording(mode: .pasteAtCursor)
+            try beginRecording(mode: mode)
+            if case .routed(_, let requestId) = mode {
+                publishRouteEvent("state", ["requestId": requestId.uuidString, "state": DictationState.recording.rawValue])
+            }
         } catch CallerDictationError.busy(let state) {
             logger.warning("Hearsay is \(state.rawValue), ignoring hotkey start")
             diagnosticLog.event("recording.start.ignored", level: .warning, fields: ["state": state.rawValue])
@@ -777,7 +789,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             throw CallerDictationError.busy(state: currentDictationState)
         }
 
-        if case .pasteAtCursor = mode, activeCallerRequest != nil {
+        if activeCallerRequest != nil, activeCallerRequest?.mode != mode {
             throw CallerDictationError.busy(state: currentDictationState)
         }
 
@@ -969,6 +981,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let requestId = activeCallerRequest?.id {
             localAPIServer?.publishState(requestId: requestId, state: .transcribing)
         }
+        if case .routed(_, let requestId) = activeDictationMode {
+            publishRouteEvent("state", ["requestId": requestId.uuidString, "state": DictationState.transcribing.rawValue])
+        }
         
         logger.info("Starting transcription with ID: \(transcriptionID.uuidString)")
         diagnosticLog.event("transcription.start", fields: [
@@ -1050,6 +1065,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         .completed(requestId: requestId, text: output.finalText, durationSeconds: audioDuration)
                     )
                     SoundPlayer.shared.play(.paste)
+                case .routed(_, let requestId):
+                    // If the caller went away while this was transcribing, paste it as usual.
+                    let text = output.finalText
+                    let result = DictationResult.completed(requestId: requestId, text: text, durationSeconds: audioDuration)
+                    self.publishRouteEvent("result", result) { delivered in
+                        DispatchQueue.main.async {
+                            if delivered {
+                                SoundPlayer.shared.play(.paste)
+                            } else {
+                                logger.info("Route went away before delivery, pasting instead")
+                                self.deliverTranscriptToFocusedApp(text)
+                            }
+                        }
+                    }
                 }
 
                 // In dev mode, preserve the audio recording
@@ -1266,7 +1295,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Preserve the recording so it isn't wasted; record a retryable entry.
         let isPasteMode: Bool
-        if case .pasteAtCursor = self.activeDictationMode { isPasteMode = true } else { isPasteMode = false }
+        if case .returnToCaller = self.activeDictationMode { isPasteMode = false } else { isPasteMode = true }
         if isPasteMode, let savedPath = self.preserveRecording(audioURL: audioURL) {
             HistoryStore.shared.add(text: "", durationSeconds: audioDuration, audioFilePath: savedPath, failed: true)
             logger.info("Saved failed recording for retry: \(savedPath)")
@@ -1349,7 +1378,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let requestId = activeCallerRequest?.id {
             localAPIServer?.publishError(requestId: requestId, message: message)
         }
+        if case .routed(_, let requestId) = activeDictationMode {
+            publishRouteEvent("error", DictationResult.failed(requestId: requestId, error: message))
+        }
         clearActiveDictationSession()
+    }
+
+    /// Tell the caller holding the route how its dictation is going. Reports
+    /// `false` when the route is gone, so the result can be pasted instead.
+    private func publishRouteEvent(_ name: String, _ object: Encodable, completion: ((Bool) -> Void)? = nil) {
+        guard case .routed(let caller, _) = activeDictationMode,
+              let route = activeRoute, route.caller == caller,
+              let localAPIServer else {
+            completion?(false)
+            return
+        }
+        localAPIServer.sendRouteEvent(routeId: route.id, name: name, object: object, completion: completion)
+    }
+
+    /// The hold key turned out to be part of another app's shortcut (Tiro uses
+    /// Right Shift + Right Option): drop the recording without transcribing it.
+    private func cancelHotkeyRecording() {
+        guard isRecording, activeCallerRequest == nil else { return }
+        logger.info("Hold key was part of a shortcut, dropping the recording")
+        diagnosticLog.event("recording.cancelled_by_shortcut")
+        if case .routed(_, let requestId) = activeDictationMode {
+            publishRouteEvent("result", DictationResult.cancelled(requestId: requestId))
+        }
+        isRecording = false
+        statusBar.showRecordingState(false)
+        _ = audioRecorder.stop()
+        _ = ScreenshotManager.shared.endSession()
+        _ = ClipboardManager.shared.endSession()
+        hotkeyMonitor.disableScreenshotHotKey()
+        recordingIndicator.showFigureCount = false
+        recordingIndicator.showClipCount = false
+        clearActiveDictationSession()
+        recordingWindow.fadeOut()
     }
 
     private func clearActiveDictationSession() {
@@ -1770,6 +1835,31 @@ extension AppDelegate: HearsayLocalAPIServerDelegate {
     @MainActor
     func localAPIState() -> DictationState {
         currentDictationState
+    }
+
+    @MainActor
+    func localAPIRoute() -> DictationRoute? {
+        activeRoute
+    }
+
+    @MainActor
+    func claimRoute(caller: String, label: String?) throws -> DictationRoute {
+        if let activeRoute, activeRoute.caller != caller {
+            throw CallerDictationError.routeTaken(caller: activeRoute.caller)
+        }
+        let route = DictationRoute(id: UUID(), caller: caller, label: label, claimedAt: Date())
+        activeRoute = route
+        logger.info("Hotkey dictation now goes to \(caller)")
+        diagnosticLog.event("route.claimed", fields: ["caller": caller])
+        return route
+    }
+
+    @MainActor
+    func releaseRoute(id: UUID) {
+        guard activeRoute?.id == id else { return }
+        diagnosticLog.event("route.released", fields: ["caller": activeRoute?.caller ?? ""])
+        activeRoute = nil
+        logger.info("Hotkey dictation pastes at the cursor again")
     }
 
     @MainActor

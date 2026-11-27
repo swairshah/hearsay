@@ -3,6 +3,20 @@ import Foundation
 enum DictationMode: Equatable {
     case pasteAtCursor
     case returnToCaller(requestId: UUID)
+    /// A hotkey dictation started while a caller holds the route: the result goes
+    /// to that caller instead of being pasted, and falls back to pasting if the
+    /// caller has gone away by the time the transcript is ready.
+    case routed(caller: String, requestId: UUID)
+}
+
+/// A caller that asked to receive hotkey dictations instead of having them
+/// pasted at the cursor. It lasts as long as the caller keeps its
+/// `POST /v1/route` stream open.
+struct DictationRoute {
+    let id: UUID
+    let caller: String
+    let label: String?
+    let claimedAt: Date
 }
 
 enum DictationState: String, Codable {
@@ -61,6 +75,7 @@ struct DictationResult: Codable {
 
 enum CallerDictationError: LocalizedError {
     case busy(state: DictationState)
+    case routeTaken(caller: String)
     case invalidRequest(String)
     case notFound
     case microphonePermissionMissing
@@ -72,6 +87,8 @@ enum CallerDictationError: LocalizedError {
         switch self {
         case .busy(let state):
             return "Hearsay is already \(state.rawValue)"
+        case .routeTaken(let caller):
+            return "Dictation is already routed to \(caller)"
         case .invalidRequest(let message):
             return message
         case .notFound:
@@ -91,6 +108,8 @@ enum CallerDictationError: LocalizedError {
         switch self {
         case .busy:
             return "busy"
+        case .routeTaken:
+            return "route_taken"
         case .invalidRequest:
             return "invalid_request"
         case .notFound:
@@ -112,7 +131,7 @@ enum CallerDictationError: LocalizedError {
             return 400
         case .notFound:
             return 404
-        case .busy:
+        case .busy, .routeTaken:
             return 409
         case .microphonePermissionMissing, .transcriberUnavailable:
             return 503

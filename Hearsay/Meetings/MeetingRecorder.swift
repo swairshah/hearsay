@@ -874,8 +874,8 @@ final class MeetingRecorder {
     private func noteWords(_ text: String) {
         noteSpeech()
         if MeetingWrapUpDetector.isClosing(text) {
-            goodbyeHeardAt = Date()
-            wrapUpPrompted = false
+            // Ask at most once per recording.
+            if !wrapUpPrompted { goodbyeHeardAt = Date() }
         } else if MeetingWrapUpDetector.wordCount(text) >= MeetingWrapUpDetector.continuationWords {
             goodbyeHeardAt = nil
         }

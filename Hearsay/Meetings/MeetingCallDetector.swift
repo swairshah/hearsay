@@ -29,9 +29,11 @@ final class MeetingCallDetector {
     private var missingPolls = 0
 
     private static let pollInterval: TimeInterval = 3
-    /// Polls in a row before a call counts as started / ended.
-    private static let startPolls = 2
-    private static let endPolls = 4
+    /// Polls in a row before a call counts as started / ended. Generous on
+    /// both sides so muting, device switches and brief mic checks don't
+    /// read as a new call (≈15 s to start, ≈60 s to end).
+    private static let startPolls = 5
+    private static let endPolls = 20
 
     private static let nativeApps: [(prefix: String, name: String)] = [
         ("us.zoom.xos", "Zoom"),

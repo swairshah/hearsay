@@ -507,12 +507,16 @@ private final class MeetingSettingsView: NSView {
         stack.addArrangedSubview(silenceNote)
 
         stack.addArrangedSubview(checkbox("Ask to stop when people say goodbye", MeetingSettings.askAfterGoodbyes,
-                                          tip: "After \"thanks everyone\", \"bye\" or \"talk soon\" and 30 seconds of quiet. Hearsay asks; it never stops by itself.") {
+                                          tip: "After \"thanks everyone\", \"bye\" or \"talk soon\" and a minute of quiet. Hearsay asks once per recording; it never stops by itself.") {
             MeetingSettings.askAfterGoodbyes = $0
         })
+        stack.addArrangedSubview(checkbox("Ask to stop when the call app hangs up", MeetingSettings.askWhenCallEnds,
+                                          tip: "When Zoom, Teams, Meet, … has stopped using the mic for a minute. Answering \"Keep Going\" to any stop question silences the rest for that recording.") {
+            MeetingSettings.askWhenCallEnds = $0
+        })
 
-        stack.addArrangedSubview(checkbox("Offer to record when a call starts", MeetingSettings.suggestRecordingOnCalls,
-                                          tip: "Zoom, Teams, Webex, FaceTime, Slack, and Google Meet in your browser.") {
+        stack.addArrangedSubview(checkbox("Show a pop-up offering to record calls", MeetingSettings.suggestRecordingOnCalls,
+                                          tip: "Zoom, Teams, Webex, FaceTime, Slack, and Google Meet in your browser. Asks at most once every 45 minutes per app.") {
             MeetingSettings.suggestRecordingOnCalls = $0
             NotificationCenter.default.post(name: .meetingSettingsChanged, object: nil)
         })

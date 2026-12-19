@@ -6,7 +6,7 @@ import Foundation
 enum MeetingWrapUpDetector {
 
     /// How long nobody may speak after a goodbye before we ask.
-    static let quietSeconds: TimeInterval = 30
+    static let quietSeconds: TimeInterval = 60
 
     /// A goodbye only counts near the end of an utterance: "Thanks everyone
     /// for joining, let's get started" opens a meeting rather than closing it.

@@ -32,6 +32,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var onboardingWindowController: OnboardingWindowController?
     private var settingsWindowController: SettingsWindowController?
     private let callDetector = MeetingCallDetector()
+    /// When we last offered to record each call app (by name), so a declined
+    /// call isn't offered again every time the app reopens the mic.
+    private var lastRecordOffer: [String: Date] = [:]
+    private static let recordOfferCooldown: TimeInterval = 45 * 60
+    /// Set once the user says "Keep Going" (or closes) any "stop recording?"
+    /// card; no more of those cards for the rest of that recording.
+    private var stopPromptsMuted = false
     
     // MARK: - Dev Mode
     
@@ -470,6 +477,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func handleMeetingEvent(_ event: MeetingRecorderEvent) {
         switch event {
         case .started(let id):
+            stopPromptsMuted = false
             statusBar.showMeetingRecordingState(true)
             SoundPlayer.shared.play(.recordingStart)
             if settingsWindowController?.window?.isVisible == true {
@@ -495,33 +503,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 onDismiss: nil
             ))
         case .silenceReminder(let minutes):
-            MeetingPromptPanel.shared.show(.init(
+            showStopPrompt(
                 symbol: "waveform.slash",
-                tone: .recording,
                 title: "Still in the meeting?",
                 message: "No one has spoken for \(minutes) minutes. Hearsay is still recording.",
-                primaryTitle: "Stop Recording",
-                secondaryTitle: "Keep Going",
-                timeout: nil,
-                onPrimary: { MeetingRecorder.shared.stop() },
-                onSecondary: { MeetingRecorder.shared.snoozeSilenceReminder() },
-                onDismiss: { MeetingRecorder.shared.snoozeSilenceReminder() }
-            ))
+                onKeepGoing: { MeetingRecorder.shared.snoozeSilenceReminder() }
+            )
         case .wrapUpSuggested:
+            guard MeetingSettings.askAfterGoodbyes else { return }
             let title = MeetingRecorder.shared.currentMeetingID
                 .flatMap { MeetingStore.shared.document(id: $0)?.title } ?? "the meeting"
-            MeetingPromptPanel.shared.show(.init(
+            showStopPrompt(
                 symbol: "hand.wave",
-                tone: .recording,
                 title: "Sounds like the meeting wrapped up",
-                message: "Stop recording “\(title)” and save the transcript?",
-                primaryTitle: "Stop Recording",
-                secondaryTitle: "Keep Going",
-                timeout: nil,
-                onPrimary: { MeetingRecorder.shared.stop() },
-                onSecondary: nil,
-                onDismiss: nil
-            ))
+                message: "Stop recording “\(title)” and save the transcript?"
+            )
         case .autoStopped(_, let minutes):
             logger.info("Meeting auto-stopped after \(minutes) silent minutes")
         case .failed(let message):
@@ -533,6 +529,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func offerToRecord(_ call: MeetingCallDetector.Call) {
         guard !MeetingRecorder.shared.isActive, MeetingSettings.suggestRecordingOnCalls else { return }
+        if let last = lastRecordOffer[call.name], Date().timeIntervalSince(last) < Self.recordOfferCooldown {
+            diagnosticLog.event("meeting.call_detected_quiet", fields: ["app": call.name])
+            return
+        }
+        lastRecordOffer[call.name] = Date()
         diagnosticLog.event("meeting.call_detected", fields: ["app": call.name])
         MeetingPromptPanel.shared.show(.init(
             symbol: "phone.connection",
@@ -541,32 +542,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             message: "Record and transcribe it on this Mac?",
             primaryTitle: "Record",
             secondaryTitle: "Not Now",
-            timeout: 25,
+            timeout: 15,
             onPrimary: { [weak self] in self?.startMeetingRecording(source: call.name) },
             onSecondary: nil,
-            onDismiss: nil
-        ))
+            onDismiss: nil,
+            linkTitle: "Don't ask again",
+            onLink: { [weak self] in
+                MeetingSettings.suggestRecordingOnCalls = false
+                NotificationCenter.default.post(name: .meetingSettingsChanged, object: nil)
+                self?.updateCallDetector()
+            }
+        ), kind: "record")
     }
 
     private func offerToStop(after call: MeetingCallDetector.Call) {
         if !MeetingRecorder.shared.isActive {
             // The "record?" card is stale once the call is over.
-            MeetingPromptPanel.shared.dismiss()
+            if MeetingPromptPanel.shared.currentKind == "record" {
+                MeetingPromptPanel.shared.dismiss()
+            }
             return
         }
-        guard MeetingRecorder.shared.isRecording else { return }
-        MeetingPromptPanel.shared.show(.init(
+        guard MeetingRecorder.shared.isRecording, MeetingSettings.askWhenCallEnds else { return }
+        showStopPrompt(
             symbol: "phone.down",
-            tone: .recording,
             title: "\(call.name) call ended",
-            message: "Stop recording and save the transcript?",
+            message: "Stop recording and save the transcript?"
+        )
+    }
+
+    /// One "stop recording?" card at a time, and none after the user has
+    /// chosen to keep going during this recording.
+    private func showStopPrompt(symbol: String, title: String, message: String, onKeepGoing: (() -> Void)? = nil) {
+        guard MeetingRecorder.shared.isRecording, !stopPromptsMuted,
+              MeetingPromptPanel.shared.currentKind != "stop" else { return }
+        let keepGoing: () -> Void = { [weak self] in
+            self?.stopPromptsMuted = true
+            onKeepGoing?()
+        }
+        MeetingPromptPanel.shared.show(.init(
+            symbol: symbol,
+            tone: .recording,
+            title: title,
+            message: message,
             primaryTitle: "Stop Recording",
             secondaryTitle: "Keep Going",
             timeout: nil,
             onPrimary: { MeetingRecorder.shared.stop() },
-            onSecondary: nil,
-            onDismiss: nil
-        ))
+            onSecondary: keepGoing,
+            onDismiss: keepGoing
+        ), kind: "stop")
     }
 
     private func showMeetingAlert(_ title: String, _ message: String) {

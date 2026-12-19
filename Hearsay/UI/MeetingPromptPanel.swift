@@ -24,6 +24,9 @@ final class MeetingPromptPanel {
         var onSecondary: (() -> Void)?
         /// Closed with ✕ or timed out.
         var onDismiss: (() -> Void)?
+        /// Optional small text link in the bottom-left corner (e.g. "Don't ask again").
+        var linkTitle: String? = nil
+        var onLink: (() -> Void)? = nil
     }
 
     static let shared = MeetingPromptPanel()
@@ -85,9 +88,19 @@ final class MeetingPromptPanel {
 
     var isShowing: Bool { panel != nil }
 
+    /// Caller-defined tag of the prompt on screen, so callers can avoid
+    /// replacing one prompt with another of the same kind.
+    private(set) var currentKind: String?
+
+    func show(_ prompt: Prompt, kind: String) {
+        show(prompt)
+        currentKind = kind
+    }
+
     private enum Action {
         case primary
         case secondary
+        case link
         case close
     }
 
@@ -97,6 +110,7 @@ final class MeetingPromptPanel {
         switch action {
         case .primary: prompt.onPrimary()
         case .secondary: prompt.onSecondary?()
+        case .link: prompt.onLink?()
         case .close: prompt.onDismiss?()
         }
     }
@@ -106,6 +120,7 @@ final class MeetingPromptPanel {
         dismissWork = nil
         let prompt = current
         current = nil
+        currentKind = nil
         if let panel {
             self.panel = nil
             NSAnimationContext.runAnimationGroup({ context in
@@ -129,6 +144,7 @@ final class MeetingPromptPanel {
         private let primaryButton = NSButton(title: "", target: nil, action: nil)
         private let secondaryButton = NSButton(title: "", target: nil, action: nil)
         private let closeButton = NSButton()
+        private let linkButton = NSButton(title: "", target: nil, action: nil)
         private let onAction: (Action) -> Void
 
         init(prompt: Prompt, onAction: @escaping (Action) -> Void) {
@@ -190,6 +206,17 @@ final class MeetingPromptPanel {
                 addSubview(secondaryButton)
             }
 
+            if let link = prompt.linkTitle {
+                linkButton.isBordered = false
+                linkButton.attributedTitle = NSAttributedString(string: link, attributes: [
+                    .font: NSFont.systemFont(ofSize: 11),
+                    .foregroundColor: NSColor.secondaryLabelColor,
+                ])
+                linkButton.target = self
+                linkButton.action = #selector(linkClicked)
+                addSubview(linkButton)
+            }
+
             closeButton.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Dismiss")?
                 .withSymbolConfiguration(.init(pointSize: 9, weight: .bold))
             closeButton.isBordered = false
@@ -239,6 +266,12 @@ final class MeetingPromptPanel {
                 let secondaryWidth = max(secondaryButton.frame.width, 80)
                 secondaryButton.frame = NSRect(x: primaryButton.frame.minX - 8 - secondaryWidth, y: buttonY, width: secondaryWidth, height: 28)
             }
+            if linkButton.superview != nil {
+                linkButton.sizeToFit()
+                let limit = (secondaryButton.superview != nil ? secondaryButton.frame.minX : primaryButton.frame.minX) - 8 - padding
+                linkButton.frame = NSRect(x: padding, y: buttonY + (28 - linkButton.frame.height) / 2,
+                                          width: min(linkButton.frame.width, limit), height: linkButton.frame.height)
+            }
         }
 
         override func viewDidChangeEffectiveAppearance() {
@@ -250,6 +283,7 @@ final class MeetingPromptPanel {
 
         @objc private func primaryClicked() { onAction(.primary) }
         @objc private func secondaryClicked() { onAction(.secondary) }
+        @objc private func linkClicked() { onAction(.link) }
         @objc private func closeClicked() { onAction(.close) }
     }
 }

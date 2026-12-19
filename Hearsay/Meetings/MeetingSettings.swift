@@ -10,16 +10,17 @@ enum MeetingSettings {
     private static let suppressEchoKey = "meetingSuppressEcho"
     private static let livePreviewKey = "meetingLivePreview"
     private static let askAfterGoodbyesKey = "meetingAskAfterGoodbyes"
+    private static let askWhenCallEndsKey = "meetingAskWhenCallEnds"
     private static let cleanUpAfterRecordingKey = "meetingCleanUpAfterRecording"
     private static let audioLimitKey = "meetingAudioLimitGB"
 
-    static let silenceReminderChoices = [0, 2, 3, 5, 10]
+    static let silenceReminderChoices = [0, 2, 3, 5, 10, 15]
     static let autoStopChoices = [0, 10, 15, 30, 60]
     static let audioLimitChoices = [0, 1, 2, 5, 10, 25]
 
     /// Ask "still in a meeting?" after this many silent minutes (0 = never).
     static var silenceReminderMinutes: Int {
-        get { integer(silenceReminderKey, default: 3) }
+        get { integer(silenceReminderKey, default: 5) }
         set { UserDefaults.standard.set(newValue, forKey: silenceReminderKey) }
     }
 
@@ -33,6 +34,12 @@ enum MeetingSettings {
     static var askAfterGoodbyes: Bool {
         get { bool(askAfterGoodbyesKey, default: true) }
         set { UserDefaults.standard.set(newValue, forKey: askAfterGoodbyesKey) }
+    }
+
+    /// Ask whether to stop when the call app stops using the microphone.
+    static var askWhenCallEnds: Bool {
+        get { bool(askWhenCallEndsKey, default: true) }
+        set { UserDefaults.standard.set(newValue, forKey: askWhenCallEndsKey) }
     }
 
     /// Offer to record when Zoom, Teams, Meet, … start using the microphone.
